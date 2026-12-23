@@ -159,6 +159,27 @@ app.MapPost("/documents/{id:guid}/approve", (Guid id, IHubContext<DocumentHub> h
 app.MapPost("/documents/{id:guid}/reject", (Guid id, IHubContext<DocumentHub> hubContext) =>
     TransitionAsync(id, "reject", Statuses.Rejected, hubContext));
 
+app.MapPost("/graphql", (GraphqlRequest? request) =>
+{
+    if (request is null)
+    {
+        return Results.BadRequest(new
+        {
+            errors = new[] { new GraphqlError("Dữ liệu yêu cầu GraphQL không hợp lệ.") }
+        });
+    }
+
+    // Dùng chung danh sách tài liệu trong bộ nhớ và lock với REST API.
+    lock (documentsLock)
+    {
+        var result = SimpleGraphqlExecutor.Execute(request.Query, documents);
+
+        return result.IsSuccess
+            ? Results.Ok(new { data = result.Data })
+            : Results.BadRequest(new { errors = result.Errors });
+    }
+});
+
 app.MapHub<DocumentHub>("/hubs/documents");
 
 app.Run();
