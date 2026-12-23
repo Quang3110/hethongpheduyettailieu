@@ -39,7 +39,7 @@ internal static class SimpleGraphqlExecutor
         @"^\s*(?:query\s+(?:[_A-Za-z][_0-9A-Za-z]*\s*)?)?\{\s*([_A-Za-z][_0-9A-Za-z]*)\s*\{\s*([^{}]*?)\s*\}\s*\}\s*$",
         RegexOptions.Singleline | RegexOptions.Compiled);
 
-    public static GraphqlExecutionResult Execute(string? query, IReadOnlyList<Document> documents)
+    public static GraphqlExecutionResult Execute(string? query, IReadOnlyList<DocumentEntity> documents)
     {
         if (string.IsNullOrWhiteSpace(query))
         {

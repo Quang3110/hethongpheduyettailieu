@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+option csharp_namespace = "Document.ValidationGrpc";
+
+package document.validation;
+
+// Dịch vụ kiểm tra tính hợp lệ của tài liệu trước khi gửi duyệt.
+service DocumentValidation {
+  rpc ValidateDocument (ValidateDocumentRequest) returns (ValidateDocumentReply);
+}
+
+message ValidateDocumentRequest {
+  string document_id = 1;
+  string title = 2;
+  string created_by = 3;
+  string reviewer = 4;
+  string status = 5;
+}
+
+message ValidateDocumentReply {
+  bool is_valid = 1;
+  string message = 2;
+}

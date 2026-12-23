@@ -4,5 +4,6 @@
     <Project Path="src/Document.Client/Document.Client.csproj" />
     <Project Path="src/Document.GraphqlClient/Document.GraphqlClient.csproj" />
     <Project Path="src/Document.RealtimeClient/Document.RealtimeClient.csproj" />
+    <Project Path="src/Document.ValidationGrpcService/Document.ValidationGrpcService.csproj" />
   </Folder>
 </Solution>

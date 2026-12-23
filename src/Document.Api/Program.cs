@@ -1,12 +1,22 @@
 using System.Text.Json.Serialization;
+using Document.ValidationGrpc;
+using Grpc.Core;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Địa chỉ dịch vụ kiểm tra tài liệu bằng gRPC.
+var validationServiceUrl = builder.Configuration["Grpc:ValidationServiceUrl"] ?? "http://localhost:5101";
+
 builder.Services.AddSignalR();
+builder.Services.AddGrpcClient<DocumentValidation.DocumentValidationClient>(options =>
+{
+    options.Address = new Uri(validationServiceUrl);
+});
 
 var app = builder.Build();
 
-var documents = new List<Document>
+var documents = new List<DocumentEntity>
 {
     new()
     {
@@ -35,7 +45,7 @@ app.MapGet("/documents", (string? status, string? reviewer) =>
 {
     lock (documentsLock)
     {
-        IEnumerable<Document> query = documents;
+        IEnumerable<DocumentEntity> query = documents;
 
         if (!string.IsNullOrWhiteSpace(status))
         {
@@ -87,7 +97,7 @@ app.MapPost("/documents", (DocumentRequest? request) =>
             errors));
     }
 
-    var document = new Document
+    var document = new DocumentEntity
     {
         Id = Guid.NewGuid(),
         Title = request!.Title!.Trim(),
@@ -106,11 +116,16 @@ app.MapPost("/documents", (DocumentRequest? request) =>
 app.MapPost("/documents/{id:guid}/submit", async (
     Guid id,
     SubmitRequest? request,
-    IHubContext<DocumentHub> hubContext) =>
+    IHubContext<DocumentHub> hubContext,
+    DocumentValidation.DocumentValidationClient validationClient,
+    HttpContext httpContext) =>
 {
-    DocumentDetailResponse detail;
-    DocumentStatusChangedMessage message;
+    string title;
+    string createdBy;
+    string status;
+    string reviewerInput;
 
+    // Đọc dữ liệu cần thiết trong lock, sau đó gọi gRPC bên ngoài lock.
     lock (documentsLock)
     {
         var document = documents.FirstOrDefault(d => d.Id == id);
@@ -119,12 +134,92 @@ app.MapPost("/documents/{id:guid}/submit", async (
             return DocumentNotFound(id);
         }
 
-        if (string.IsNullOrWhiteSpace(request?.Reviewer))
+        if (document.Status != Statuses.Draft)
+        {
+            return InvalidTransition(document, "submit");
+        }
+
+        title = document.Title;
+        createdBy = document.CreatedBy;
+        status = document.Status;
+        reviewerInput = request?.Reviewer ?? string.Empty;
+    }
+
+    var validationRequest = new ValidateDocumentRequest
+    {
+        DocumentId = id.ToString(),
+        Title = title,
+        CreatedBy = createdBy,
+        Reviewer = reviewerInput,
+        Status = status
+    };
+
+    ValidateDocumentReply validationReply;
+
+    try
+    {
+        // Deadline 5 giây và hủy theo yêu cầu của Client.
+        validationReply = await validationClient.ValidateDocumentAsync(
+            validationRequest,
+            deadline: DateTime.UtcNow.AddSeconds(5),
+            cancellationToken: httpContext.RequestAborted);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.Unavailable)
+    {
+        app.Logger.LogError(ex, "Dịch vụ kiểm tra tài liệu không khả dụng khi gửi duyệt tài liệu {DocumentId}.", id);
+        return Results.Json(
+            new ErrorResponse("VALIDATION_SERVICE_UNAVAILABLE", "Dịch vụ kiểm tra tài liệu hiện không khả dụng."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.DeadlineExceeded)
+    {
+        app.Logger.LogError(ex, "Quá thời gian chờ kiểm tra tài liệu {DocumentId}.", id);
+        return Results.Json(
+            new ErrorResponse("VALIDATION_TIMEOUT", "Quá thời gian chờ kiểm tra tài liệu."),
+            statusCode: StatusCodes.Status504GatewayTimeout);
+    }
+    catch (RpcException ex) when (ex.StatusCode == StatusCode.Cancelled && httpContext.RequestAborted.IsCancellationRequested)
+    {
+        app.Logger.LogInformation("Yêu cầu gửi duyệt tài liệu {DocumentId} đã bị Client hủy.", id);
+        return Results.StatusCode(499);
+    }
+    catch (OperationCanceledException) when (httpContext.RequestAborted.IsCancellationRequested)
+    {
+        app.Logger.LogInformation("Yêu cầu gửi duyệt tài liệu {DocumentId} đã bị Client hủy.", id);
+        return Results.StatusCode(499);
+    }
+    catch (RpcException ex)
+    {
+        app.Logger.LogError(ex, "Lỗi gRPC khi kiểm tra tài liệu {DocumentId}: {StatusCode}.", id, ex.StatusCode);
+        return Results.Json(
+            new ErrorResponse("VALIDATION_SERVICE_UNAVAILABLE", "Dịch vụ kiểm tra tài liệu hiện không khả dụng."),
+            statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+
+    if (!validationReply.IsValid)
+    {
+        // Reviewer không hợp lệ: giữ mã INVALID_REVIEWER và lỗi theo trường như tuần 2.
+        if (string.IsNullOrWhiteSpace(reviewerInput))
         {
             return Results.BadRequest(new ErrorResponse(
                 "INVALID_REVIEWER",
-                "Dữ liệu gửi duyệt không hợp lệ.",
-                new[] { new FieldError("reviewer", "reviewer là bắt buộc và không được để trống.") }));
+                validationReply.Message,
+                new[] { new FieldError("reviewer", validationReply.Message) }));
+        }
+
+        return Results.BadRequest(new ErrorResponse("INVALID_DOCUMENT", validationReply.Message));
+    }
+
+    DocumentDetailResponse detail;
+    DocumentStatusChangedMessage message;
+
+    // Vào lại lock và kiểm tra lại trạng thái trước khi cập nhật.
+    lock (documentsLock)
+    {
+        var document = documents.FirstOrDefault(d => d.Id == id);
+        if (document is null)
+        {
+            return DocumentNotFound(id);
         }
 
         if (document.Status != Statuses.Draft)
@@ -134,7 +229,7 @@ app.MapPost("/documents/{id:guid}/submit", async (
 
         var previousStatus = document.Status;
         document.Status = Statuses.Submitted;
-        document.Reviewer = request.Reviewer.Trim();
+        document.Reviewer = reviewerInput.Trim();
 
         var entry = new HistoryEntry(
             "submit",
@@ -253,7 +348,7 @@ static IResult DocumentNotFound(Guid id) =>
         "DOCUMENT_NOT_FOUND",
         $"Không tìm thấy tài liệu với id {id}."));
 
-static IResult InvalidTransition(Document document, string action)
+static IResult InvalidTransition(DocumentEntity document, string action)
 {
     var requiredStatus = action == "submit" ? Statuses.Draft : Statuses.Submitted;
 
@@ -263,10 +358,10 @@ static IResult InvalidTransition(Document document, string action)
         $"Thao tác này chỉ cho phép khi tài liệu ở trạng thái '{requiredStatus}'."));
 }
 
-static DocumentSummaryResponse ToSummary(Document document) =>
+static DocumentSummaryResponse ToSummary(DocumentEntity document) =>
     new(document.Id, document.Title, document.CreatedBy, document.Status, document.CreatedAt);
 
-static DocumentDetailResponse ToDetail(Document document) =>
+static DocumentDetailResponse ToDetail(DocumentEntity document) =>
     new(
         document.Id,
         document.Title,
@@ -328,7 +423,7 @@ public sealed class DocumentHub : Hub
         Groups.AddToGroupAsync(Context.ConnectionId, DocumentGroups.For(documentId));
 }
 
-sealed class Document
+sealed class DocumentEntity
 {
     public Guid Id { get; init; }
 
